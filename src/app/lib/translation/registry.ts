@@ -159,6 +159,16 @@ export const PROVIDERS = {
     apiKeyUrl: "https://open.bigmodel.cn/usercenter/apikeys",
     allowRelay: true,
   },
+  zai: {
+    kind: "openai-compat",
+    category: "llm",
+    label: "Z.ai (GLM)",
+    endpoint: "https://api.z.ai/api/paas/v4/chat/completions",
+    defaultModel: "glm-4.6",
+    defaultTemperature: 0.7,
+    docs: "https://docs.z.ai/",
+    apiKeyUrl: "https://z.ai/manage-apikey/apikey-list",
+  },
   doubao: {
     kind: "openai-compat",
     category: "llm",
@@ -256,7 +266,7 @@ export const PROVIDERS = {
     kind: "custom",
     category: "aggregator",
     label: "Custom LLM",
-    defaults: { url: "http://127.0.0.1:11434/v1/chat/completions", apiKey: "", model: "llama3.2", temperature: 0.7, batchSize: 20, contextWindow: 50 },
+    defaults: { url: "http://127.0.0.1:11434/v1/chat/completions", apiKey: "", model: "llama3.2", temperature: 0.7, batchSize: 20, contextWindow: 50, enableThinking: false },
   },
 
   // ===== Internal-only (in defaultConfigs + dispatch but omitted from user-facing lists) =====

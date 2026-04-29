@@ -107,6 +107,7 @@ export const groq = baseOpenAICompatServices.groq;
 export const openrouter = baseOpenAICompatServices.openrouter;
 export const moonshot = baseOpenAICompatServices.moonshot;
 export const zhipu = baseOpenAICompatServices.zhipu;
+export const zai = baseOpenAICompatServices.zai;
 export const grok = baseOpenAICompatServices.grok;
 export const doubao = baseOpenAICompatServices.doubao;
 export const qwen = baseOpenAICompatServices.qwen;
@@ -225,7 +226,7 @@ export const nvidia: TranslationService = async (params) => {
 };
 
 export const llm: TranslationService = async (params) => {
-  const { apiKey, url, model, temperature } = params;
+  const { apiKey, url, model, temperature, enableThinking } = params;
   const { effectiveSysPrompt, prompt } = preparePrompts(params);
 
   const apiEndpoint = url || defaultConfigs.llm.url!;
@@ -234,17 +235,26 @@ export const llm: TranslationService = async (params) => {
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
+  // Reasoning models (Qwen3, GLM-4.6, DeepSeek-R1) on llama.cpp/Ollama/DMR
+  // route output to `reasoning_content` when thinking is on, leaving `content`
+  // empty. The toggle drives `chat_template_kwargs.enable_thinking`; servers
+  // that don't recognize the field ignore it.
+  const requestBody: Record<string, unknown> = {
+    messages: [
+      { role: "system", content: effectiveSysPrompt },
+      { role: "user", content: prompt },
+    ],
+    model: model || defaultConfigs.llm.model!,
+    temperature: normalizeNumber(temperature, defaultConfigs.llm.temperature),
+  };
+  if (enableThinking !== undefined) {
+    requestBody.chat_template_kwargs = { enable_thinking: enableThinking };
+  }
+
   const data = await fetchJSON(apiEndpoint, {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      messages: [
-        { role: "system", content: effectiveSysPrompt },
-        { role: "user", content: prompt },
-      ],
-      model: model || defaultConfigs.llm.model!,
-      temperature: normalizeNumber(temperature, defaultConfigs.llm.temperature),
-    }),
+    body: JSON.stringify(requestBody),
     signal: params.signal,
   });
   return getOpenAICompatContent(data, "Custom LLM");
