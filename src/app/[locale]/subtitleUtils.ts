@@ -82,6 +82,52 @@ export const filterSubLines = (lines: string[], fileType: string) => {
   let assContentStartIndex = 9;
   let formatFound = false;
 
+  // Pre-compute VTT lines to skip (cue IDs + NOTE/STYLE/REGION blocks).
+  // Teams meeting VTT puts a UUID-style cue ID immediately before each timecode
+  // (e.g. "e33f7728-...../9-0"); without this skip those IDs leak into the LLM
+  // input and the model translates or hallucinates them. Cue settings on the
+  // timecode line itself (`align:start position:50%`) are already handled by
+  // the prefix-only timecode regex.
+  //
+  // Cue ID detection requires the line to be the *first non-blank line in its
+  // section* (i.e. preceded by a blank line). Without that guard, the last
+  // content line of a cue would also be classified as a cue ID for the next
+  // cue — a content line is followed by a blank then a timecode, which would
+  // pass a naive look-ahead and silently drop subtitles.
+  const VTT_TIMECODE_RE = /^[\d:.]+ --> [\d:.]+/;
+  const vttSkipIndices = new Set<number>();
+  if (fileType === "vtt") {
+    let inMetaBlock = false;
+    let prevWasBlank = true; // line 0 is treated as start-of-section
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (trimmed === "") {
+        inMetaBlock = false;
+        prevWasBlank = true;
+        continue;
+      }
+      if (!inMetaBlock && /^(NOTE|STYLE|REGION)(\s|$)/.test(trimmed)) {
+        inMetaBlock = true;
+      }
+      if (inMetaBlock) {
+        vttSkipIndices.add(i);
+        prevWasBlank = false;
+        continue;
+      }
+      // Cue ID: first non-blank line in a section, not itself a timecode,
+      // followed (after any blanks) by a timecode line.
+      if (prevWasBlank && !VTT_TIMECODE_RE.test(trimmed)) {
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j].trim();
+          if (next === "") continue;
+          if (VTT_TIMECODE_RE.test(next)) vttSkipIndices.add(i);
+          break;
+        }
+      }
+      prevWasBlank = false;
+    }
+  }
+
   if (fileType === "ass") {
     const eventIndex = lines.findIndex((line) => line.trim() === "[Events]");
     if (eventIndex !== -1) {
@@ -122,7 +168,8 @@ export const filterSubLines = (lines: string[], fileType: string) => {
           const isTimecode = /^[\d:.]+ --> [\d:.]+/.test(trimmedLine);
           const isWebVTTHeader = trimmedLine.startsWith("WEBVTT");
           const isComment = trimmedLine.startsWith("#");
-          isContent = isValidSubtitleLine(line) && !isTimecode && !isWebVTTHeader && !isComment;
+          const isVttSkip = vttSkipIndices.has(index);
+          isContent = isValidSubtitleLine(line) && !isTimecode && !isWebVTTHeader && !isComment && !isVttSkip;
           // Strip YouTube VTT inline tags: <c>, </c>, and karaoke timestamps like <00:00:06.040>
           extractedContent = line.replace(/<\/?c>/g, "").replace(/<[\d:.]+>/g, "");
         } else {
@@ -239,6 +286,112 @@ export const restoreAssAfterTranslation = (translatedLines: string[], tagMaps: A
 
     return restored;
   });
+};
+
+// VTT voice tags (`<v Speaker>...</v>`) — common in Teams/BBC/Netflix-style
+// captions where each cue is wrapped with the speaker's name. Teams meeting
+// VTT splits one cue across multiple lines (opening tag on first, closing on
+// last) — we MERGE those into a single LLM call to halve the request count
+// and let the model translate the full sentence as one coherent unit, then
+// SPLIT the translation back to the original line count for re-assembly.
+// The speaker name is metadata and must not be sent to the LLM (otherwise it
+// gets translated or the model emits broken hybrid syntax like `[/v>`).
+const VTT_OPEN_TAG_REGEX = /^<v[^>]*>/;
+const VTT_CLOSE_TAG = "</v>";
+// Defensive cap so a malformed cue without a closing tag can't swallow the
+// whole transcript into one massive request.
+const VTT_MAX_MERGE_LINES = 8;
+
+interface VttTagMap {
+  /** Opening tag captured from the start of the cue, e.g. "<v Matteo Fabbri>" */
+  speakerTag: string;
+  /** Whether the cue ended with </v> */
+  hasClosingTag: boolean;
+  /** How many original contentLines this merged cue covers (for split-back) */
+  originalLineCount: number;
+}
+
+export const prepareVttForTranslation = (contentLines: string[]): { cleanLines: string[]; tagMaps: VttTagMap[] } => {
+  const cleanLines: string[] = [];
+  const tagMaps: VttTagMap[] = [];
+
+  let i = 0;
+  while (i < contentLines.length) {
+    const firstLine = contentLines[i];
+    const openMatch = firstLine.match(VTT_OPEN_TAG_REGEX);
+    const speakerTag = openMatch ? openMatch[0] : "";
+    let firstStripped = openMatch ? firstLine.substring(speakerTag.length) : firstLine;
+
+    // Single-line cue (open + close on same line, OR no <v> tag at all)
+    const firstClosesHere = firstStripped.endsWith(VTT_CLOSE_TAG);
+    if (firstClosesHere) {
+      firstStripped = firstStripped.substring(0, firstStripped.length - VTT_CLOSE_TAG.length);
+    }
+    if (firstClosesHere || !speakerTag) {
+      // Without a speaker tag we can't reliably detect cue boundaries (plain
+      // VTT without voice tags), so each line is its own cue.
+      cleanLines.push(firstStripped);
+      tagMaps.push({ speakerTag, hasClosingTag: firstClosesHere, originalLineCount: 1 });
+      i++;
+      continue;
+    }
+
+    // Multi-line cue: collect continuation lines until closing tag, a new
+    // cue's opening tag, or the safety cap.
+    const buffer = [firstStripped];
+    let foundClose = false;
+    let j = i + 1;
+    while (j < contentLines.length && j - i < VTT_MAX_MERGE_LINES) {
+      const next = contentLines[j];
+      // A new <v Speaker> tag means a new cue started without proper close — bail.
+      if (VTT_OPEN_TAG_REGEX.test(next)) break;
+      if (next.endsWith(VTT_CLOSE_TAG)) {
+        buffer.push(next.substring(0, next.length - VTT_CLOSE_TAG.length));
+        foundClose = true;
+        j++;
+        break;
+      }
+      buffer.push(next);
+      j++;
+    }
+
+    cleanLines.push(buffer.join("\n"));
+    tagMaps.push({ speakerTag, hasClosingTag: foundClose, originalLineCount: j - i });
+    i = j;
+  }
+
+  return { cleanLines, tagMaps };
+};
+
+export const restoreVttAfterTranslation = (translatedLines: string[], tagMaps: VttTagMap[]): string[] => {
+  const restored: string[] = [];
+
+  translatedLines.forEach((translated, i) => {
+    const map = tagMaps[i];
+    if (!map) {
+      restored.push(translated);
+      return;
+    }
+
+    const expected = map.originalLineCount;
+    let parts = (translated ?? "").split("\n");
+
+    // Pad with empties or merge overflow into the last slot so the output line
+    // count matches the original — re-assembly maps 1:1 against contentIndices.
+    if (parts.length < expected) {
+      parts = parts.concat(new Array(expected - parts.length).fill(""));
+    } else if (parts.length > expected) {
+      const overflow = parts.slice(expected - 1).join(" ");
+      parts = [...parts.slice(0, expected - 1), overflow];
+    }
+
+    if (map.speakerTag) parts[0] = map.speakerTag + parts[0];
+    if (map.hasClosingTag) parts[parts.length - 1] = parts[parts.length - 1] + VTT_CLOSE_TAG;
+
+    for (const p of parts) restored.push(p);
+  });
+
+  return restored;
 };
 
 // ASS 文件头模板
