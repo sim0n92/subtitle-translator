@@ -11,6 +11,29 @@ export type LlmPreset = {
   userPrompt?: string;
 };
 
+// Built-in starter presets seeded for first-time users (zero stored presets).
+// Once a user saves any preset, the persisted array overrides this default
+// and the seeds no longer apply — safe to add more without disturbing users.
+const DEFAULT_LLM_PRESETS: LlmPreset[] = [
+  {
+    id: "preset-docker-model-runner-qwen3.6-35b",
+    name: "Docker Model Runner — Qwen3.6 35B",
+    config: {
+      url: "http://localhost:12434/engines/v1/chat/completions",
+      apiKey: "",
+      model: "ai/qwen3.6:35B",
+      temperature: 0.2,
+      // batchSize=1 matches DMR/llama.cpp's single inference slot — higher
+      // values just queue requests, they do not parallelize on this backend.
+      batchSize: 1,
+      // 15 keeps each LLM call's token budget low enough that Qwen3.6 35B
+      // returns all [TRANSLATE_X] markers without triggering the fallback path.
+      contextWindow: 15,
+      enableThinking: false,
+    },
+  },
+];
+
 type TranslationConfigs = Record<string, TranslationConfig>;
 
 type UseLlmPresetsDeps = {
@@ -28,7 +51,7 @@ type UseLlmPresetsDeps = {
  * local Ollama and a remote gateway without re-typing settings.
  */
 export const useLlmPresets = ({ translationConfigs, setTranslationConfigs, effectiveSysPrompt, effectiveUserPrompt, setSysPrompt, setUserPrompt }: UseLlmPresetsDeps) => {
-  const [llmPresets, setLlmPresets] = useLocalStorage<LlmPreset[]>("llmPresets", []);
+  const [llmPresets, setLlmPresets] = useLocalStorage<LlmPreset[]>("llmPresets", DEFAULT_LLM_PRESETS);
   const [activePresetId, setActivePresetId] = useLocalStorage<string>("activePresetId", "");
 
   const getLlmConfig = () => translationConfigs["llm"] || getDefaultConfig("llm");
